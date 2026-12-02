@@ -9,18 +9,22 @@ import requests
 from pypdf import PdfReader
 from docx import Document
 from openpyxl import load_workbook
+from openai import OpenAI
+import anthropic
 
-# ====================== 常數定義：Groq視覺模型白名單 ======================
-VISION_MODEL_IDS = {
-    "llama-4-scout-17b-16e-instruct",
+# ====================== 常數定義 ======================
+GROQ_VISION_MODELS = [
     "llama-3.2-11b-vision-preview",
-    "llama-3.2-90b-vision-preview"
-}
+    "llama-3.2-90b-vision-preview",
+    "llama-4-scout-17b-16e-instruct"
+]
+OPENAI_VISION_MODELS = ["gpt-4o-mini","gpt-4o"]
+ANTHROPIC_VISION_MODELS = ["claude-3-haiku-20240307","claude-3-sonnet-20240229","claude-3-opus-20240229"]
 
 # ====================== 頁面設定 ======================
-st.set_page_config(page_title="AI 教學助手 Groq/Ollama", page_icon="🤖", layout="wide")
+st.set_page_config(page_title="AI 教學助手 Groq/OpenAI/Claude/Ollama", page_icon="🤖", layout="wide")
 st.title("🤖 AI 教學助手")
-st.markdown("類似 ChatGPT / Claude 對話介面，支援上傳PDF/Word/Excel/TXT/圖片，台灣女聲朗讀")
+st.markdown("ChatGPT/Claude風格對話，支援PDF/Word/Excel/TXT/圖片上傳、台灣女聲朗讀；支援 Groq / OpenAI / Claude / Ollama")
 
 # ====================== 文件解析函數 ======================
 def parse_pdf(file_bytes: bytes) -> str:
@@ -72,16 +76,15 @@ def extract_file_content(uploaded_file) -> str:
     else:
         return ""
 
-# ====================== Groq API 驗證、取得模型清單 ======================
+# ====================== Groq 取得文字模型清單 ======================
 @st.cache_data(ttl=300)
-def groq_fetch_models(api_key: str):
+def groq_fetch_text_models(api_key: str):
     try:
         client = groq.Groq(api_key=api_key)
         resp = client.models.list()
         all_models = [m.id for m in resp.data if m.active]
-        text_models = [mid for mid in all_models if mid not in VISION_MODEL_IDS]
-        vision_models = [mid for mid in all_models if mid in VISION_MODEL_IDS]
-        return True, text_models, vision_models
+        text_models = [mid for mid in all_models if mid not in GROQ_VISION_MODELS]
+        return True, text_models, ""
     except Exception as e:
         return False, [], str(e)
 
@@ -110,7 +113,7 @@ def render_audio_btn(msg_idx: int, content: str):
             except Exception as e:
                 st.error(f"語音錯誤：{str(e)}")
 
-# ====================== AI呼叫函數 ======================
+# ====================== AI呼叫函數 Groq ======================
 def groq_text_call(api_key: str, model_id: str, messages: list):
     client = groq.Groq(api_key=api_key)
     res = client.chat.completions.create(model=model_id, messages=messages)
@@ -128,6 +131,42 @@ def groq_vision_call(api_key: str, model_id: str, user_prompt: str, image_b64: s
     res = client.chat.completions.create(model=model_id, messages=msg)
     return res.choices[0].message.content
 
+# ====================== AI呼叫函數 OpenAI ======================
+def openai_text_call(api_key:str, model_id:str, messages:list):
+    client = OpenAI(api_key=api_key)
+    resp = client.chat.completions.create(model=model_id, messages=messages)
+    return resp.choices[0].message.content
+
+def openai_vision_call(api_key:str, model_id:str, prompt:str, image_b64:str, file_context:str):
+    client = OpenAI(api_key=api_key)
+    content = []
+    if file_context.strip():
+        content.append({"type":"text","text":f"參考文件內容:\n{file_context}\n\n使用者問題:{prompt}"})
+    else:
+        content.append({"type":"text","text":prompt})
+    content.append({"type":"image_url","image_url":{"url":f"data:image/png;base64,{image_b64}"}})
+    msg = [{"role":"user","content":content}]
+    res = client.chat.completions.create(model=model_id, messages=msg)
+    return res.choices[0].message.content
+
+# ====================== AI呼叫函數 Claude(Anthropic) ======================
+def claude_text_call(api_key:str, model_id:str, messages:list):
+    client = anthropic.Anthropic(api_key=api_key)
+    resp = client.messages.create(model=model_id, messages=messages, max_tokens=2048)
+    return resp.content[0].text
+
+def claude_vision_call(api_key:str, model_id:str, prompt:str, image_b64:str, file_context:str):
+    client = anthropic.Anthropic(api_key=api_key)
+    content = []
+    if file_context.strip():
+        content.append({"type":"text","text":f"參考文件內容:\n{file_context}\n\n使用者問題:{prompt}"})
+    else:
+        content.append({"type":"text","text":prompt})
+    content.append({"type":"image","source":{"type":"base64","media_type":"image/png","data":image_b64}})
+    resp = client.messages.create(model=model_id, messages=[{"role":"user","content":content}], max_tokens=2048)
+    return resp.content[0].text
+
+# ====================== Ollama ======================
 def ollama_call(model: str, messages: list):
     url = "http://localhost:11434/api/chat"
     payload = {"model":model, "messages":messages, "stream":False}
@@ -137,7 +176,7 @@ def ollama_call(model: str, messages: list):
         data = r.json()
         return data["message"]["content"]
     except requests.exceptions.RequestException as e:
-        return f"Ollama呼叫失敗：{str(e)}\n⚠️Streamlit Cloud無法連接本機Ollama，請切換Groq雲端"
+        return f"Ollama呼叫失敗：{str(e)}\n⚠️Streamlit Cloud無法連接本機Ollama，請切換雲端API"
 
 # ====================== Session狀態初始化 ======================
 def init_session():
@@ -151,50 +190,55 @@ def init_session():
         st.session_state.groq_key_valid = False
     if "groq_text_models" not in st.session_state:
         st.session_state.groq_text_models = []
-    if "groq_vision_models" not in st.session_state:
-        st.session_state.groq_vision_models = []
 
 init_session()
 
 # ====================== 側邊欄UI ======================
 with st.sidebar:
     st.header("⚙️設定")
-    run_mode = st.radio("執行模式", ["Groq雲端", "Ollama本地"])
+    provider = st.radio("API供應商", ["Groq雲端", "OpenAI", "Claude(Anthropic)", "Ollama本地"])
 
-    if run_mode == "Groq雲端":
+    selected_model = None
+    model_category = "文字型(僅文件/純文字)"
+
+    if provider == "Groq雲端":
         groq_apikey = st.text_input("Groq API Key", type="password")
-        if st.button("✅驗證並載入模型"):
+        if st.button("✅驗證並載入文字模型"):
             if not groq_apikey.strip():
                 st.warning("請輸入API Key")
             else:
-                with st.spinner("驗證金鑰、取得模型清單"):
-                    ok, txt_mod, vis_mod = groq_fetch_models(groq_apikey)
+                with st.spinner("驗證金鑰"):
+                    ok, txt_mod, err_msg = groq_fetch_text_models(groq_apikey)
                     if ok:
                         st.session_state.groq_key_valid = True
                         st.session_state.groq_text_models = txt_mod
-                        st.session_state.groq_vision_models = vis_mod
-                        st.success(f"✅金鑰有效！文字模型:{len(txt_mod)}個｜視覺模型:{len(vis_mod)}個")
+                        st.success(f"✅金鑰有效！文字模型:{len(txt_mod)}個｜視覺模型內建3支")
                     else:
                         st.session_state.groq_key_valid = False
-                        st.error(f"❌驗證失敗：{vis_mod}")
-
-        # 先選擇模型類別：文字型 / 視覺型
+                        st.error(f"❌驗證失敗：{err_msg}")
         model_category = st.radio("模型類別", ["文字型(僅文件/純文字)", "視覺型(可讀圖片+文件)"])
         if model_category == "文字型(僅文件/純文字)":
             if st.session_state.groq_text_models:
-                selected_groq_model = st.selectbox("選擇文字模型", st.session_state.groq_text_models)
+                selected_model = st.selectbox("選擇文字模型", st.session_state.groq_text_models)
             else:
-                selected_groq_model = None
                 st.info("請先驗證API Key載入模型清單")
         else:
-            if st.session_state.groq_vision_models:
-                selected_groq_model = st.selectbox("選擇視覺模型", st.session_state.groq_vision_models)
-            else:
-                selected_groq_model = None
-                st.info("請先驗證API Key，帳號若無視覺模型此處會是空")
+            st.info("💡Groq視覺模型為內建；呼叫失敗多半代表帳號尚未開通權限")
+            selected_model = st.selectbox("選擇Groq視覺模型", GROQ_VISION_MODELS)
 
-    else:
+    elif provider == "OpenAI":
+        openai_apikey = st.text_input("OpenAI API Key", type="password")
+        model_category = st.radio("模型類別", ["視覺型(可讀圖片+文件)"])
+        selected_model = st.selectbox("選擇OpenAI視覺模型", OPENAI_VISION_MODELS)
+
+    elif provider == "Claude(Anthropic)":
+        claude_apikey = st.text_input("Claude API Key", type="password")
+        model_category = st.radio("模型類別", ["視覺型(可讀圖片+文件)"])
+        selected_model = st.selectbox("選擇Claude視覺模型", ANTHROPIC_VISION_MODELS)
+
+    elif provider == "Ollama本地":
         ollama_model_name = st.text_input("Ollama模型名稱", value="llama3")
+        selected_model = ollama_model_name
         model_category = "文字型(僅文件/純文字)"
 
     st.divider()
@@ -204,7 +248,6 @@ with st.sidebar:
 
     if up_file:
         fn = up_file.name.lower()
-        # 互斥：上傳圖片就清空檔案；上傳檔案就清空圖片
         if fn.endswith(("png","jpg","jpeg")):
             st.session_state.file_context = ""
             img_bytes = up_file.getvalue()
@@ -243,54 +286,57 @@ for idx, msg in enumerate(st.session_state.chat_history):
         if msg["role"] == "assistant":
             render_audio_btn(idx, msg["content"])
 
-# ====================== 聊天輸入框（Enter送出） ======================
+# ====================== 聊天輸入框 ======================
 user_query = st.chat_input("輸入問題，按Enter送出...")
 if user_query:
-    # ----------前置檢查規則----------
     block_send = False
     warn_msg = ""
-    # Groq模式檢查
-    if run_mode == "Groq雲端":
+
+    # 前置檢查
+    if provider == "Groq雲端":
         if not st.session_state.groq_key_valid:
             block_send = True
             warn_msg = "⚠️尚未驗證有效的Groq API Key，請先至側邊欄驗證"
-        if selected_groq_model is None:
+        if model_category == "文字型(僅文件/純文字)" and selected_model is None:
             block_send = True
-            warn_msg = "⚠️請先選擇模型(先驗證API Key載入模型清單)"
-        # 有載入圖片，但選的是文字型模型
+            warn_msg = "⚠️請先選擇文字模型(先驗證API Key載入模型清單)"
         if st.session_state.image_b64 is not None and model_category == "文字型(僅文件/純文字)":
             block_send = True
             warn_msg = "⚠️目前已載入圖片，請切換【視覺型】模型類別，才能辨識圖片內容"
-    else:
-        # Ollama模式檢查
+    elif provider == "OpenAI":
+        if not openai_apikey:
+            block_send = True
+            warn_msg = "⚠️請輸入 OpenAI API Key"
+    elif provider == "Claude(Anthropic)":
+        if not claude_apikey:
+            block_send = True
+            warn_msg = "⚠️請輸入 Claude API Key"
+    elif provider == "Ollama本地":
         if st.session_state.image_b64 is not None:
             block_send = True
-            warn_msg = "⚠️Ollama本模式不支援圖片辨識，請切換Groq雲端+視覺型模型，或清除圖片"
+            warn_msg = "⚠️Ollama模式不支援圖片辨識，請切換Groq/OpenAI/Claude，或清除圖片"
 
     if block_send:
         st.warning(warn_msg)
     else:
-        # 把使用者訊息寫入歷史，畫面顯示
         st.session_state.chat_history.append({"role":"user", "content": user_query})
         with st.chat_message("user"):
             st.markdown(user_query)
 
         with st.chat_message("assistant"):
             placeholder = st.empty()
+            ai_answer = ""
             try:
-                ai_answer = ""
-                if run_mode == "Groq雲端":
-                    # 有圖片就走視覺接口
+                if provider == "Groq雲端":
                     if st.session_state.image_b64 is not None:
                         ai_answer = groq_vision_call(
                             api_key=groq_apikey,
-                            model_id=selected_groq_model,
+                            model_id=selected_model,
                             user_prompt=user_query,
                             image_b64=st.session_state.image_b64,
                             file_context=st.session_state.file_context
                         )
                     else:
-                        # 純文字：組合歷史+文件上下文
                         messages = []
                         for h in st.session_state.chat_history:
                             if h["role"] == "user" and st.session_state.file_context.strip() and len(messages)==0:
@@ -302,17 +348,39 @@ if user_query:
                                 messages.append({"role":"user", "content": prompt_with_doc})
                             else:
                                 messages.append({"role":h["role"], "content":h["content"]})
-                        ai_answer = groq_text_call(groq_apikey, selected_groq_model, messages)
-                else:
-                    # Ollama
+                        ai_answer = groq_text_call(groq_apikey, selected_model, messages)
+
+                elif provider == "OpenAI":
+                    if st.session_state.image_b64 is not None:
+                        ai_answer = openai_vision_call(openai_apikey, selected_model, user_query, st.session_state.image_b64, st.session_state.file_context)
+                    else:
+                        messages = list(st.session_state.chat_history)
+                        ai_answer = openai_text_call(openai_apikey, selected_model, messages)
+
+                elif provider == "Claude(Anthropic)":
+                    if st.session_state.image_b64 is not None:
+                        ai_answer = claude_vision_call(claude_apikey, selected_model, user_query, st.session_state.image_b64, st.session_state.file_context)
+                    else:
+                        messages = list(st.session_state.chat_history)
+                        ai_answer = claude_text_call(claude_apikey, selected_model, messages)
+
+                elif provider == "Ollama本地":
                     messages = list(st.session_state.chat_history)
-                    ai_answer = ollama_call(ollama_model_name, messages)
+                    ai_answer = ollama_call(selected_model, messages)
 
                 placeholder.markdown(ai_answer)
                 st.session_state.chat_history.append({"role":"assistant", "content": ai_answer})
 
-            except Exception as err:
-                err_text = f"❌執行錯誤：{str(err)}"
-                placeholder.error(err_text)
-                st.session_state.chat_history.append({"role":"assistant", "content": err_text})
+            except groq.BadRequestError as groq_err:
+                err_raw = str(groq_err).lower()
+                if "model_decommissioned" in err_raw or "not authorized" in err_raw or "access" in err_raw:
+                    ai_answer = "❌你的 Groq 帳號尚未開通此視覺模型權限。\n可以切換供應商為 OpenAI / Claude 繼續使用圖片辨識。"
+                else:
+                    ai_answer = f"❌Groq請求錯誤：{str(groq_err)}"
+                placeholder.error(ai_answer)
+                st.session_state.chat_history.append({"role":"assistant", "content": ai_answer})
+            except Exception as general_err:
+                ai_answer = f"❌執行錯誤：{str(general_err)}"
+                placeholder.error(ai_answer)
+                st.session_state.chat_history.append({"role":"assistant", "content": ai_answer})
         st.rerun()

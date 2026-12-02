@@ -7,3 +7,5 @@ pandas>=2.0.0
 edge-tts>=6.1.0
 requests>=2.31.0
 pillow>=10.0.0
+openai>=1.50.0
+anthropic>=0.32.0
